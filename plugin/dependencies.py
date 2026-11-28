@@ -14,10 +14,12 @@ with a fixed argument list, and its output is kept on the logger
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import subprocess
 import sys
+import sysconfig
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
@@ -51,9 +53,10 @@ def ensure_pydantic(*, install: bool = False) -> None:
 
     :param install: When true and no compatible package can be imported, create
         the isolated environment and install :data:`PYDANTIC_REQUIREMENT`.
-    :raises PydanticUnavailable: The package is missing, or an incompatible
-        copy is already loaded.
-    :raises RuntimeError: The install was requested and pip failed.
+    :raises PydanticUnavailable: The package is missing, cannot be imported
+        cleanly, or an incompatible copy is already loaded.
+    :raises RuntimeError: The install was requested and pip failed, or the
+        installed packages still cannot be imported.
     """
     if _cached_pydantic_status() == "ok":
         _require_or_install_extras(install=install)
@@ -67,31 +70,61 @@ def ensure_pydantic(*, install: bool = False) -> None:
         )
     _activate_existing_environment()
     found = _distribution_version()
+    import_error: ImportError | None = None
     if found and pydantic_version_is_supported(found):
-        import pydantic  # noqa: F401
-
-        _require_or_install_extras(install=install)
-        return
+        try:
+            import pydantic  # noqa: F401
+        except ImportError as exc:
+            _clear_pydantic_modules()
+            import_error = exc
+        else:
+            _require_or_install_extras(install=install)
+            return
     if not install:
+        if import_error is not None:
+            raise PydanticUnavailable(
+                f"Pydantic {found} was found, but importing it failed "
+                f"({import_error}). The plugin can install or repair it "
+                "into an isolated environment."
+            ) from import_error
         raise PydanticUnavailable(
             "Pydantic "
             f"{PYDANTIC_REQUIREMENT} is not available to this QGIS Python. "
             "It is the schema library of the RUBEM submodule. "
             "The plugin can install it into an isolated environment."
         )
-    _install_pydantic()
+    _install_pydantic(reinstall=import_error is not None)
     _activate_existing_environment()
+    importlib.invalidate_caches()
     if "pydantic" in sys.modules and _cached_pydantic_status() != "ok":
         raise PydanticUnavailable(
             f"Installed {PYDANTIC_REQUIREMENT}, but this process already "
             "imported another Pydantic. Restart QGIS and open the project again."
         )
-    import pydantic
+    try:
+        import pydantic
+    except ImportError as exc:
+        _clear_pydantic_modules()
+        candidates = ", ".join(
+            str(path) for path in _site_packages_dirs(dependency_environment())
+        )
+        raise RuntimeError(
+            f"Installed {', '.join(ISOLATED_REQUIREMENTS)} into "
+            f"{dependency_environment()}, but importing pydantic failed "
+            f"({exc}). Checked site-packages: {candidates}."
+        ) from exc
 
     if not pydantic_version_is_supported(pydantic.__version__):
         raise PydanticUnavailable(
             f"Installed {PYDANTIC_REQUIREMENT}, but imported "
             f"{pydantic.__version__}. Restart QGIS and open the project again."
+        )
+    still_missing = _pure_python_modules_missing()
+    if still_missing:
+        raise RuntimeError(
+            "Installed "
+            + ", ".join(ISOLATED_REQUIREMENTS)
+            + f" but still missing: {', '.join(still_missing)}"
         )
 
 
@@ -207,21 +240,94 @@ def _distribution_version() -> str | None:
         return None
 
 
-def _activate_existing_environment() -> None:
-    """Add an already-created dependency environment to ``sys.path``."""
-    site = _site_packages(dependency_environment())
-    if not site.is_dir():
-        return
-    entry = str(site)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+def _clear_pydantic_modules() -> None:
+    """Remove partially imported ``pydantic`` / ``pydantic_core`` modules."""
+    for name in list(sys.modules):
+        if (
+            name == "pydantic"
+            or name.startswith("pydantic.")
+            or name == "pydantic_core"
+            or name.startswith("pydantic_core.")
+        ):
+            sys.modules.pop(name, None)
 
 
-def _install_pydantic() -> None:
+def _activate_existing_environment() -> list[Path]:
+    """Add an already-created dependency environment's site-packages to ``sys.path``.
+
+    Python 3.15+ on multilib POSIX systems (such as Fedora where
+    ``sys.platlibdir == 'lib64'``) creates separate ``platlib`` (``lib64``) and
+    ``purelib`` (``lib``) directories instead of symlinking ``lib64 -> lib``.
+    Both directories are activated (``platlib`` first) and deduplicated by
+    resolved path so earlier symlinked environments are not added twice.
+
+    :returns: Newly inserted site-packages directories in ``sys.path`` order.
+    """
+    existing_resolved: set[str] = set()
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            existing_resolved.add(str(Path(entry).resolve()))
+        except OSError:
+            existing_resolved.add(entry)
+
+    to_insert: list[Path] = []
+    seen_resolved: set[str] = set(existing_resolved)
+    for site_dir in _site_packages_dirs(dependency_environment()):
+        if not site_dir.is_dir():
+            continue
+        try:
+            resolved = str(site_dir.resolve())
+        except OSError:
+            resolved = str(site_dir)
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
+        to_insert.append(site_dir)
+
+    for site_dir in reversed(to_insert):
+        sys.path.insert(0, str(site_dir))
+    if to_insert:
+        importlib.invalidate_caches()
+    return to_insert
+
+
+def _venv_needs_recreate(destination: Path, python: Path) -> bool:
+    """Return whether ``destination`` must be created or cleared before install."""
+    if not python.is_file():
+        return True
+    cfg = destination / "pyvenv.cfg"
+    if not cfg.is_file():
+        return False
+    expected = f"{sys.version_info.major}.{sys.version_info.minor}"
+    try:
+        content = cfg.read_text(encoding="utf-8")
+    except OSError:
+        return True
+    for line in content.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if key.strip().lower() not in ("version", "version_info"):
+            continue
+        parts = value.strip().split(".")
+        if (
+            len(parts) >= 2
+            and parts[0].isdigit()
+            and parts[1].isdigit()
+            and f"{parts[0]}.{parts[1]}" != expected
+        ):
+            return True
+    return False
+
+
+def _install_pydantic(*, reinstall: bool = False) -> None:
+    """Create the isolated venv if needed and install pure-Python requirements."""
     destination = dependency_environment()
     python = _venv_python(destination)
     _LOGGER.info("Installing %s into %s", ", ".join(ISOLATED_REQUIREMENTS), destination)
-    if not python.is_file():
+    if _venv_needs_recreate(destination, python):
         host_python = resolve_host_python()
         if host_python is None:
             raise RuntimeError(
@@ -230,21 +336,24 @@ def _install_pydantic() -> None:
                 f"is {sys.executable!r} and no Python interpreter was found "
                 "under the interpreter prefixes or beside it."
             )
-        _run([str(host_python), "-m", "venv", str(destination)])
-    _run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            *ISOLATED_REQUIREMENTS,
-        ]
-    )
-    site = _site_packages(destination)
-    entry = str(site)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+        venv_command = [str(host_python), "-m", "venv"]
+        if destination.exists():
+            venv_command.append("--clear")
+        venv_command.append(str(destination))
+        _run(venv_command)
+    pip_command = [
+        str(python),
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+    ]
+    if reinstall:
+        pip_command.append("--force-reinstall")
+    pip_command.extend(ISOLATED_REQUIREMENTS)
+    _run(pip_command)
+    _activate_existing_environment()
+    importlib.invalidate_caches()
 
 
 def _venv_python(destination: Path) -> Path:
@@ -253,11 +362,50 @@ def _venv_python(destination: Path) -> Path:
     return destination / "bin" / "python"
 
 
-def _site_packages(destination: Path) -> Path:
+def _site_packages_dirs(destination: Path) -> list[Path]:
+    """Return candidate ``site-packages`` directories (``platlib`` before ``purelib``)."""
     if sys.platform == "win32":
-        return destination / "Lib" / "site-packages"
-    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    return destination / "lib" / version / "site-packages"
+        return [destination / "Lib" / "site-packages"]
+    abiflags = str(getattr(sys, "abiflags", ""))
+    abi_thread = "t" if "t" in abiflags else ""
+    py_short = f"{sys.version_info.major}.{sys.version_info.minor}"
+    version = f"python{py_short}{abi_thread}"
+    platlibdir = str(getattr(sys, "platlibdir", "lib") or "lib")
+
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        raw = str(path)
+        if raw not in seen:
+            seen.add(raw)
+            candidates.append(path)
+
+    try:
+        paths = sysconfig.get_paths(
+            "venv",
+            vars={
+                "base": str(destination),
+                "platbase": str(destination),
+                "platlibdir": platlibdir,
+                "py_version_short": py_short,
+                "abi_thread": abi_thread,
+            },
+        )
+    except KeyError:
+        paths = {}
+    for key in ("platlib", "purelib"):
+        raw_path = paths.get(key)
+        if raw_path:
+            add(Path(raw_path))
+
+    libdirs: list[str] = [platlibdir]
+    if sys.platform != "darwin":
+        libdirs.append("lib64")
+    libdirs.append("lib")
+    for libdir in libdirs:
+        add(destination / libdir / version / "site-packages")
+    return candidates
 
 
 def _run(command: list[str]) -> None:

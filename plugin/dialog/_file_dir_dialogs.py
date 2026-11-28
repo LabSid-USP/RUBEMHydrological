@@ -15,7 +15,11 @@ def getDirectoryPath(self, caption):
         self, caption=caption, directory=self.lastOpenedDirectory
     )
     if directoryPath:
-        return f"{directoryPath}/"
+        sep = "\\" if "\\" in directoryPath and "/" not in directoryPath else "/"
+        stripped = directoryPath.rstrip("/\\")
+        if not stripped:
+            return sep
+        return f"{stripped}{sep}"
 
 
 def getFilePath(self, caption, filter, selectedFilter=""):

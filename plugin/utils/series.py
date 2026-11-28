@@ -21,6 +21,8 @@ def splitDirFilePrefix(filePath):
     # become ``./`` so Save cannot rewrite DIRECTORIES to a root-like path.
     if not directoryPath or directoryPath.strip("/\\") == "":
         directoryPath = "."
+    else:
+        directoryPath = directoryPath.rstrip("/\\")
     # Split extension from file name
     filePrefix, _ = os.path.splitext(fileName)
     return f"{directoryPath}/", "".join(filter(str.isalpha, filePrefix))
