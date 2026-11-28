@@ -316,3 +316,239 @@ def test_run_project_forwards_to_isolated_model(monkeypatch, tmp_path: Path) -> 
     message = run_project(str(config))
     assert "RUBEM wrote" in message
     assert out_dir in message
+
+
+def _isolated_dep_context(monkeypatch, env_dir: Path):
+    """Isolate dependency imports to ``env_dir`` and restore host state cleanly."""
+    import contextlib
+    import importlib
+    import sys
+
+    prefixes = ("pydantic", "pydantic_core", "humanize", "dateutil")
+
+    @contextlib.contextmanager
+    def _ctx():
+        monkeypatch.setenv("RUBEM_HYDROLOGICAL_PYTHON_DEPS", str(env_dir))
+        saved_path = list(sys.path)
+        saved_modules = {
+            name: sys.modules.pop(name)
+            for name in list(sys.modules)
+            if any(
+                name == prefix or name.startswith(f"{prefix}.") for prefix in prefixes
+            )
+        }
+        sys.path[:] = [
+            entry
+            for entry in saved_path
+            if "site-packages" not in entry and "dist-packages" not in entry
+        ]
+        importlib.invalidate_caches()
+        try:
+            yield
+        finally:
+            for name in list(sys.modules):
+                if any(
+                    name == prefix or name.startswith(f"{prefix}.")
+                    for prefix in prefixes
+                ):
+                    sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)
+            sys.path[:] = saved_path
+            importlib.invalidate_caches()
+
+    return _ctx()
+
+
+def _write_fake_pydantic_dist(site_dir: Path, version: str = "2.12.0") -> None:
+    dist_info = site_dir / f"pydantic-{version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: pydantic\nVersion: {version}\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.unit
+def test_activate_existing_environment_adds_separate_platlib_and_purelib(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Separate ``lib64`` (platlib) and ``lib`` (purelib) dirs are both activated."""
+    import sys
+
+    from plugin import dependencies as deps
+
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    env_dir = tmp_path / "python-deps"
+    pure_site = env_dir / "lib" / ver / "site-packages"
+    plat_site = env_dir / "lib64" / ver / "site-packages"
+    pure_site.mkdir(parents=True)
+    plat_site.mkdir(parents=True)
+
+    _write_fake_pydantic_dist(pure_site, "2.12.0")
+    (pure_site / "pydantic").mkdir()
+    (pure_site / "pydantic" / "__init__.py").write_text(
+        "import pydantic_core\n__version__ = '2.12.0'\n",
+        encoding="utf-8",
+    )
+    (pure_site / "humanize").mkdir()
+    (pure_site / "humanize" / "__init__.py").write_text("", encoding="utf-8")
+    (pure_site / "dateutil").mkdir()
+    (pure_site / "dateutil" / "__init__.py").write_text("", encoding="utf-8")
+    (plat_site / "pydantic_core").mkdir()
+    (plat_site / "pydantic_core" / "__init__.py").write_text(
+        "__version__ = '2.33.0'\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(deps.sys, "platform", "linux")
+    monkeypatch.setattr(deps.sys, "platlibdir", "lib64", raising=False)
+    with _isolated_dep_context(monkeypatch, env_dir):
+        added = deps._activate_existing_environment()
+        assert added == [plat_site, pure_site]
+        assert sys.path.index(str(plat_site)) < sys.path.index(str(pure_site))
+        deps.ensure_pydantic()
+        import pydantic
+        import pydantic_core
+
+        assert pydantic.__version__ == "2.12.0"
+        assert pydantic_core.__version__ == "2.33.0"
+
+
+@pytest.mark.unit
+def test_activate_existing_environment_deduplicates_lib64_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When ``lib64 -> lib`` is a symlink, only one site-packages entry is added."""
+    import os
+    import sys
+
+    from plugin import dependencies as deps
+
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    env_dir = tmp_path / "python-deps"
+    pure_site = env_dir / "lib" / ver / "site-packages"
+    pure_site.mkdir(parents=True)
+    try:
+        os.symlink("lib", env_dir / "lib64")
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+
+    monkeypatch.setattr(deps.sys, "platform", "linux")
+    monkeypatch.setattr(deps.sys, "platlibdir", "lib64", raising=False)
+    with _isolated_dep_context(monkeypatch, env_dir):
+        added = deps._activate_existing_environment()
+        assert len(added) == 1
+        assert added[0].resolve() == pure_site.resolve()
+
+
+@pytest.mark.unit
+def test_broken_pydantic_import_raises_pydantic_unavailable_and_repairs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A broken pydantic install triggers PydanticUnavailable and --force-reinstall."""
+    import sys
+
+    from plugin import dependencies as deps
+
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    env_dir = tmp_path / "python-deps"
+    pure_site = env_dir / "lib" / ver / "site-packages"
+    plat_site = env_dir / "lib64" / ver / "site-packages"
+    pure_site.mkdir(parents=True)
+    plat_site.mkdir(parents=True)
+    (env_dir / "bin").mkdir(parents=True)
+    (env_dir / "bin" / "python").touch()
+    (env_dir / "pyvenv.cfg").write_text(
+        f"version = {sys.version_info.major}.{sys.version_info.minor}.0\n",
+        encoding="utf-8",
+    )
+
+    _write_fake_pydantic_dist(pure_site, "2.12.0")
+    (pure_site / "pydantic").mkdir()
+    (pure_site / "pydantic" / "_partial.py").write_text("X = 1\n", encoding="utf-8")
+    (pure_site / "pydantic" / "__init__.py").write_text(
+        "from . import _partial  # noqa: F401\n"
+        "import pydantic_core\n"
+        "__version__ = '2.12.0'\n",
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str]) -> None:
+        commands.append(command)
+        (plat_site / "pydantic_core").mkdir(exist_ok=True)
+        (plat_site / "pydantic_core" / "__init__.py").write_text(
+            "__version__ = '2.33.0'\n", encoding="utf-8"
+        )
+        (pure_site / "humanize").mkdir(exist_ok=True)
+        (pure_site / "humanize" / "__init__.py").write_text("", encoding="utf-8")
+        (pure_site / "dateutil").mkdir(exist_ok=True)
+        (pure_site / "dateutil" / "__init__.py").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(deps.sys, "platform", "linux")
+    monkeypatch.setattr(deps.sys, "platlibdir", "lib64", raising=False)
+    monkeypatch.setattr(deps, "_run", fake_run)
+    with _isolated_dep_context(monkeypatch, env_dir):
+        with pytest.raises(deps.PydanticUnavailable, match="pydantic_core"):
+            deps.ensure_pydantic(install=False)
+        assert "pydantic" not in sys.modules
+        assert "pydantic._partial" not in sys.modules
+
+        deps.ensure_pydantic(install=True)
+        import pydantic
+
+        assert pydantic.__version__ == "2.12.0"
+
+    assert len(commands) == 1
+    assert "--force-reinstall" in commands[0]
+    assert deps.PYDANTIC_REQUIREMENT in commands[0]
+
+
+@pytest.mark.unit
+def test_install_pydantic_recreates_venv_on_python_version_mismatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An existing venv created by a different Python minor version is cleared."""
+    from plugin import dependencies as deps
+
+    env_dir = tmp_path / "python-deps"
+    (env_dir / "bin").mkdir(parents=True)
+    (env_dir / "bin" / "python").touch()
+    (env_dir / "pyvenv.cfg").write_text("version = 3.99.0\n", encoding="utf-8")
+
+    host_py = tmp_path / "host" / "python3.15"
+    host_py.parent.mkdir(parents=True)
+    host_py.touch()
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(deps.sys, "platform", "linux")
+    monkeypatch.setattr(deps, "dependency_environment", lambda: env_dir)
+    monkeypatch.setattr(deps, "resolve_host_python", lambda: host_py)
+    monkeypatch.setattr(deps, "_run", commands.append)
+
+    deps._install_pydantic()
+
+    assert len(commands) == 2
+    assert commands[0] == [str(host_py), "-m", "venv", "--clear", str(env_dir)]
+    assert commands[1][1:4] == ["-m", "pip", "install"]
+
+
+@pytest.mark.unit
+def test_resolve_host_python_posix_prefers_exact_version_over_python3(
+    tmp_path: Path,
+) -> None:
+    """On POSIX, ``python<major>.<minor>`` beats generic ``python3``."""
+    prefix = tmp_path / "prefix"
+    bin_dir = prefix / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python3").touch()
+    (bin_dir / "python3.15").touch()
+
+    found = resolve_host_python(
+        executable=tmp_path / "qgis",
+        base_executable="",
+        prefixes=[prefix],
+        platform="linux",
+        version_info=(3, 15),
+    )
+    assert found == bin_dir / "python3.15"

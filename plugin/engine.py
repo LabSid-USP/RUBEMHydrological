@@ -216,7 +216,7 @@ def resolve_host_python(
                 add(prefix / name)
             add(prefix / "Scripts" / "python.exe")
         else:
-            for name in ("python3", "python", f"python{major}.{minor}"):
+            for name in (f"python{major}.{minor}", "python3", "python"):
                 add(prefix / "bin" / name)
 
     if base_executable:
@@ -229,7 +229,7 @@ def resolve_host_python(
         for name in ("python.exe", "python3.exe", "pythonw.exe"):
             add(executable.with_name(name))
     else:
-        for name in ("python3", "python", f"python{major}.{minor}"):
+        for name in (f"python{major}.{minor}", "python3", "python"):
             add(executable.with_name(name))
 
     # Layout-specific fallbacks (no PATH lookup).
@@ -248,13 +248,14 @@ def resolve_host_python(
                 if digits == f"{major}{minor}":
                     add(candidate)
     else:
+        add(executable.parent / "bin" / f"python{major}.{minor}")
         add(executable.parent / "bin" / "python3")
         add(executable.parent / "bin" / "python")
-        add(executable.parent / "bin" / f"python{major}.{minor}")
         if platform_name == "darwin":
             # Contents/MacOS/bin/python3 in an app bundle; this is the
             # ``executable.parent / bin`` candidate above when the host
             # binary itself lives in Contents/MacOS.
+            add(executable.parent / "MacOS" / "bin" / f"python{major}.{minor}")
             add(executable.parent / "MacOS" / "bin" / "python3")
 
     return next((c for c in candidates if c.is_file()), None)

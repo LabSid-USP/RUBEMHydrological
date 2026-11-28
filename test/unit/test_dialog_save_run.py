@@ -84,6 +84,10 @@ def _ensure_qgis_importable() -> None:
 
     class QFileDialog:
         @staticmethod
+        def getExistingDirectory(*_args, **_kwargs):
+            return ""
+
+        @staticmethod
         def getOpenFileName(*_args, **_kwargs):
             return "", ""
 
@@ -145,14 +149,15 @@ def _load_dialog_modules():
         package.__file__ = str(ROOT / "plugin" / "dialog" / "__init__.py")
         sys.modules["plugin.dialog"] = package
         created_stub = True
+    import plugin.dialog._file_dir_dialogs as file_dir_dialogs
     import plugin.dialog._project as project
     import plugin.dialog._window as window
     import plugin.dialog._worker as worker
 
-    return project, window, worker, created_stub
+    return file_dir_dialogs, project, window, worker, created_stub
 
 
-project, window, worker, _DIALOG_STUB_CREATED = _load_dialog_modules()
+file_dir_dialogs, project, window, worker, _DIALOG_STUB_CREATED = _load_dialog_modules()
 
 
 def teardown_module(_module=None) -> None:
@@ -967,6 +972,94 @@ def test_run_long_task_disables_run_without_fake_cancel() -> None:
 
     dialog.btn_Run.setEnabled.assert_called_with(False)
     dialog.btn_Cancel.clicked.connect.assert_not_called()
+
+
+@pytest.mark.unit
+def test_prompt_pydantic_install_reports_worker_failure_visibly() -> None:
+    """Install failures clear the lock and surface in log, QgsMessageLog, and bar."""
+    dialog = _dialog()
+    dialog.bar = MagicMock()
+    created: list = []
+
+    class _Signal:
+        def __init__(self) -> None:
+            self.slots: list = []
+
+        def connect(self, slot) -> None:
+            self.slots.append(slot)
+
+        def emit(self, *args) -> None:
+            for slot in list(self.slots):
+                slot(*args)
+
+    class _Worker:
+        def __init__(self) -> None:
+            self.succeeded = _Signal()
+            self.failed = _Signal()
+            self.finished = _Signal()
+            created.append(self)
+
+        def deleteLater(self) -> None:
+            return None
+
+        def start(self) -> None:
+            self.failed.emit("pip failed: missing pydantic_core")
+
+    with (
+        patch.object(
+            project.QMessageBox,
+            "question",
+            return_value=project.QMessageBox.StandardButton.Yes,
+        ),
+        patch.object(project, "_PydanticInstallThread", _Worker),
+        patch.object(project.QgsMessageLog, "logMessage") as log_message,
+    ):
+        project._prompt_pydantic_install(
+            dialog,
+            project.PydanticUnavailable("missing pydantic"),
+            lambda: None,
+        )
+
+    assert len(created) == 1
+    assert dialog._pydantic_installing is False
+    assert any(
+        "pip failed: missing pydantic_core" in line
+        for line in dialog.textBrowser_log.lines
+    )
+    log_message.assert_called_once_with(
+        "pip failed: missing pydantic_core",
+        "RUBEM Hydrological",
+        level=project.Qgis.Critical,
+    )
+    dialog.bar.pushMessage.assert_any_call(
+        "RUBEM Hydrological",
+        "pip failed: missing pydantic_core",
+        level=project.Qgis.Critical,
+        duration=0,
+    )
+
+
+@pytest.mark.unit
+def test_get_directory_path_avoids_double_trailing_slash() -> None:
+    """Directory dialog must normalize trailing separators without doubling."""
+    cases = [
+        ("/home/user/data", "/home/user/data/"),
+        ("/home/user/data/", "/home/user/data/"),
+        ("/home/user/data//", "/home/user/data/"),
+        ("/", "/"),
+        ("C:/Users/data/", "C:/Users/data/"),
+        ("C:/", "C:/"),
+        ("C:\\Users\\data\\", "C:\\Users\\data\\"),
+        ("", None),
+    ]
+    for selected, expected in cases:
+        dialog = _dialog()
+        with patch.object(
+            file_dir_dialogs.QFileDialog,
+            "getExistingDirectory",
+            return_value=selected,
+        ):
+            assert file_dir_dialogs.getDirectoryPath(dialog, "Select") == expected
 
 
 if __name__ == "__main__":

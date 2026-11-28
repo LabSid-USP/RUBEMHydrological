@@ -18,6 +18,8 @@ pytestmark = pytest.mark.unit
         ("/etp00000.001", "./"),
         ("//etp00000.001", "./"),
         ("data/etp/etp00000.001", "data/etp/"),
+        ("C:/etp00000.001", "C:/"),
+        ("/data/etp//etp00000.001", "/data/etp/"),
     ],
 )
 def test_split_dir_file_prefix_never_uses_filesystem_root(

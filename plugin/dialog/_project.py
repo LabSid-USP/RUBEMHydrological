@@ -2,7 +2,7 @@ import configparser
 import os
 import re
 
-from qgis.core import QgsProject
+from qgis.core import Qgis, QgsMessageLog, QgsProject
 from qgis.PyQt.QtCore import QDate, QThread, pyqtSignal
 from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
 
@@ -174,6 +174,20 @@ class _PydanticInstallThread(QThread):
             self.succeeded.emit()
 
 
+def _report_dependency_error(self, message):
+    """Show dependency installation or retry errors in log and message bar."""
+    self.textBrowser_log.append(message)
+    QgsMessageLog.logMessage(message, "RUBEM Hydrological", level=Qgis.Critical)
+    bar = getattr(self, "bar", None)
+    if bar is not None:
+        bar.pushMessage(
+            "RUBEM Hydrological",
+            message,
+            level=Qgis.Critical,
+            duration=0,
+        )
+
+
 def _prompt_pydantic_install(self, exc, retry):
     """Ask once, then install off the GUI thread and call ``retry``."""
     if getattr(self, "_pydantic_installing", False):
@@ -189,6 +203,16 @@ def _prompt_pydantic_install(self, exc, retry):
         self.textBrowser_log.append(str(exc))
         return None
     self._pydantic_installing = True
+    installing_msg = "Installing Python dependencies into an isolated environment..."
+    self.textBrowser_log.append(installing_msg)
+    bar = getattr(self, "bar", None)
+    if bar is not None:
+        bar.pushMessage(
+            "RUBEM Hydrological",
+            installing_msg,
+            level=getattr(Qgis, "Info", 0),
+            duration=5,
+        )
     worker = _PydanticInstallThread()
 
     def finished_ok():
@@ -198,11 +222,11 @@ def _prompt_pydantic_install(self, exc, retry):
         try:
             retry()
         except Exception as retry_exc:
-            self.textBrowser_log.append(str(retry_exc))
+            _report_dependency_error(self, str(retry_exc))
 
     def finished_badly(message):
         self._pydantic_installing = False
-        self.textBrowser_log.append(message)
+        _report_dependency_error(self, message)
 
     worker.succeeded.connect(finished_ok)
     worker.failed.connect(finished_badly)
